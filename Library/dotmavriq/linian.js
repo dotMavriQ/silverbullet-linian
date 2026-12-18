@@ -259,6 +259,20 @@ async function fetchBatch(items) {
     warnOnce("auth:" + ws.key, `Linear refused the key for “${ws.label}”. Run “Linian: Workspaces” to fix it.`);
   }
   const data = r.json?.data;
+  // One missing issue makes Linear drop the whole answer (data: null) and name
+  // it in the error path: settle those, then ask again for the rest.
+  const errs = r.json?.errors || [];
+  if (!data && r.ok && errs.length && errs.every((e) => /^i\d+$/.test((e.path || [])[0] || ""))) {
+    const bad = new Set(errs.map((e) => Number(e.path[0].slice(1))));
+    const rest = [];
+    items.forEach((it, i) => {
+      if (!bad.has(i)) return rest.push(it);
+      S.inflight.delete(it.id);
+      nextOrFinish(it, "not-found", now);
+    });
+    if (rest.length) await fetchBatch(rest);
+    return;
+  }
   items.forEach((it, i) => {
     S.inflight.delete(it.id);
     const node = data?.["i" + i];
@@ -270,16 +284,21 @@ async function fetchBatch(items) {
       S.sessionDone.add(it.id);
       return;
     }
-    const err = (r.json?.errors || []).find((e) => (e.path || [])[0] === "i" + i);
-    const notFound = data && (err ? /not found|entity/i.test(err.message || "") || err.extensions?.code === "INVALID_INPUT" : true);
-    if (notFound && candidates(it.id)[it.attempt + 1]) {
-      S.queue.set(it.id, it.attempt + 1);
-      clearTimeout(S.timer);
-      S.timer = setTimeout(flush, 0);
-      return;
-    }
-    finish(it.id, notFound ? "not-found" : "unreachable", now);
+    const err = errs.find((e) => (e.path || [])[0] === "i" + i);
+    const notFound = !!data && (!err || /not found|entity/i.test(err.message || ""));
+    nextOrFinish(it, notFound ? "not-found" : "unreachable", now);
   });
+}
+
+// Not in this workspace: try the next one that might have it, else settle.
+function nextOrFinish(it, why, now) {
+  if (why === "not-found" && candidates(it.id)[it.attempt + 1]) {
+    S.queue.set(it.id, it.attempt + 1);
+    clearTimeout(S.timer);
+    S.timer = setTimeout(flush, 0);
+    return;
+  }
+  finish(it.id, why, now);
 }
 
 function finish(id, why, now = Date.now()) {
@@ -385,8 +404,8 @@ const SHORTCODE = /\[(L_)?([A-Za-z][A-Za-z0-9]{0,9}-\d{1,7})\]/g;
 
 function acceptShortcode(raw, known) {
   const team = raw.split("-")[0];
-  if (known.size) return known.has(team.toUpperCase());
-  return team === team.toUpperCase(); // no team lists yet: uppercase keys only
+  if (team !== team.toUpperCase()) return false; // team keys are uppercase, as in Linear
+  return known.size ? known.has(team) : true;
 }
 
 // Code spans and fenced blocks, as [from, to] ranges; cached per document.
@@ -444,7 +463,7 @@ function decorate(view) {
       if (before === "[" || before === "!" || after === "(" || after === "]" || after === "[" || after === ":") continue;
       if (inRanges(code, s)) continue;
       if (st.selection.ranges.some((r) => r.from <= e && r.to >= s)) continue; // editing: show the text
-      const id = mm[2].toUpperCase();
+      const id = mm[2];
       out.push(Deco.replace({ widget: new Widget(id, mm[1] ? "x" : "c") }).range(s, e));
       want(id);
     }
@@ -481,7 +500,7 @@ function chipRendered(root) {
       const frag = document.createDocumentFragment();
       while ((mm = SHORTCODE.exec(text))) {
         if (!acceptShortcode(mm[2], known)) continue;
-        const id = mm[2].toUpperCase();
+        const id = mm[2];
         frag.append(text.slice(last, mm.index), makeWrap(id, mm[1] ? "x" : "c"));
         last = mm.index + mm[0].length;
         want(id);
