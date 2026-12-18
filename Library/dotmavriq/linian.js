@@ -12,7 +12,7 @@ const LS_WORKSPACES = "linian:workspaces";
 const DB_NAME = "linian";
 const DB_STORE = "issues";
 const ENDPOINT = "https://api.linear.app/graphql";
-const BATCH = 40;
+const BATCH = 20;
 
 const PRIORITY_ICONS = { 0: "⚪", 1: "🔴", 2: "🟠", 3: "🟡", 4: "🔵" };
 const PRIORITY_LABELS = { 0: "No priority", 1: "Urgent", 2: "High", 3: "Medium", 4: "Low" };
@@ -20,7 +20,7 @@ const PRIORITY_LABELS = { 0: "No priority", 1: "Urgent", 2: "High", 3: "Medium",
 // One shared state, kept on globalThis so re-importing the module (scripts
 // reloaded) never stacks listeners or editor extensions.
 const S = (globalThis.__linian ??= {
-  settings: { priorityIcons: true, avatars: true, autoRefresh: true, refreshHours: 6, maxCache: 1000 },
+  settings: { priorityIcons: true, avatars: true, autoRefresh: true, refreshHours: 6, maxCache: 1000, folder: "Library/Linian" },
   notify: null,
   cache: new Map(), // id -> {issue, ws, fetchedAt, lastAttempt, status}
   missing: new Map(), // id -> "not-found" | "unreachable" | "no-workspace" (this session only)
@@ -36,7 +36,22 @@ const S = (globalThis.__linian ??= {
   warned: new Set(),
   observer: null,
   card: null,
+  teams: new Set(), // team keys seen in saved issues (snapshots, cache)
+  snapshots: new Map(), // org urlKey -> snapshot file contents
+  dirtySnaps: new Set(),
+  snapTimer: 0,
+  pause: new Map(), // workspace key -> paused until (rate limit)
+  channel: null,
+  unknown: new Map(), // id -> {since, checkedAt}: codes Linear never knew
+  budget: new Map(), // workspace key -> request times in the last minute
 });
+S.teams ??= new Set();
+S.snapshots ??= new Map();
+S.dirtySnaps ??= new Set();
+S.pause ??= new Map();
+S.unknown ??= new Map();
+S.budget ??= new Map();
+S.trace ??= [];
 
 // ---------------------------------------------------------------- utilities
 
@@ -84,7 +99,26 @@ function saveWorkspaces(ws) {
   S.memo = null;
 }
 
+// At most 30 requests a minute per key from this tab, whatever happens.
+async function slot(key) {
+  for (;;) {
+    const now = Date.now();
+    const recent = (S.budget.get(key) || []).filter((t) => now - t < 60e3);
+    if (recent.length < 30) {
+      recent.push(now);
+      S.budget.set(key, recent);
+      return;
+    }
+    await new Promise((r) => setTimeout(r, recent[0] + 60e3 - now + 20));
+  }
+}
+
 async function gql(key, query, variables) {
+  await slot(key);
+  // Last 50 requests, in memory only (see requestLog()).
+  const ws = workspaces().find((w) => w.key === key);
+  S.trace.push({ at: new Date().toISOString(), ws: ws?.label || "(new key)", what: query.includes("issues(first") ? "status check" : query.includes("organization") ? "key check" : "full", ids: Object.values(variables || {}).flat().length });
+  if (S.trace.length > 50) S.trace.shift();
   let res;
   try {
     res = await fetch(ENDPOINT, {
@@ -101,7 +135,7 @@ async function gql(key, query, variables) {
   } catch {
     /* not JSON */
   }
-  return { ok: res.ok, status: res.status, json };
+  return { ok: res.ok, status: res.status, json, retryAfter: res.headers.get("Retry-After") };
 }
 
 const isAuthError = (r) =>
@@ -129,7 +163,7 @@ async function inspectKey(key) {
 
 function knownTeams() {
   const ws = workspaces();
-  const set = new Set();
+  const set = new Set(S.teams);
   for (const w of ws) for (const t of w.teams || []) set.add(t);
   return set;
 }
@@ -141,7 +175,7 @@ function candidates(id) {
   return owners.length ? owners : ws;
 }
 
-// ---------------------------------------------------------------- cache (IndexedDB, this device only)
+// ---------------------------------------------------------------- device cache (IndexedDB)
 
 function db() {
   return (S.dbp ??= new Promise((resolve, reject) => {
@@ -165,13 +199,20 @@ async function dbRun(mode, fn) {
 function loadCache() {
   return (S.cacheLoaded ??= (async () => {
     try {
+      // Ask the browser not to clear this site's storage under pressure.
+      await navigator.storage?.persist?.();
+    } catch {
+      /* not offered */
+    }
+    try {
       const d = await db();
       await new Promise((resolve) => {
         const req = d.transaction(DB_STORE).objectStore(DB_STORE).openCursor();
         req.onsuccess = () => {
           const c = req.result;
           if (!c) return resolve();
-          if (c.value?.issue) S.cache.set(c.key, c.value);
+          if (typeof c.key === "string" && c.key.startsWith("?")) S.unknown.set(c.key.slice(1), c.value);
+          else if (c.value?.issue) adopt(c.key, c.value);
           c.continue();
         };
         req.onerror = () => resolve();
@@ -179,35 +220,215 @@ function loadCache() {
     } catch {
       /* no IndexedDB: memory cache only */
     }
-    repaint();
+    await loadSnapshots();
+    S.ready = true;
+    refreshEditor();
+    wantVisible(); // decide now, with everything saved at hand
   })());
 }
 
-function store(id, entry) {
+// Take an entry from the device cache, a snapshot or another tab if it is newer
+// than what we hold.
+function adopt(id, entry) {
+  const have = S.cache.get(id);
+  if (have && (have.issue.updatedAt || "") > (entry.issue.updatedAt || "")) return false;
+  if (have && have.issue.updatedAt === entry.issue.updatedAt && lastWord(have) >= lastWord(entry) && have.fetchedAt >= entry.fetchedAt) return false;
   S.cache.set(id, entry);
+  if (entry.issue.team?.key) S.teams.add(entry.issue.team.key);
+  return true;
+}
+
+// When Linear last said anything about this issue (for merging copies).
+const lastWord = (e) => Math.max(ts(e.issue?.linian?.checkedAt), ts(e.issue?.linian?.confirmedAt), ts(e.issue?.savedAt));
+
+// Worth writing to the synced copy: new content, a change of life (gone,
+// restored), or a confirmation more than a day newer than the saved one.
+function snapWorthy(before, after) {
+  if (!before) return true;
+  const a = before.issue;
+  const b = after.issue;
+  if (a.updatedAt !== b.updatedAt || !Array.isArray(a.comments) || a.identifier !== b.identifier) return true;
+  if ((a.linian?.gone || null) !== (b.linian?.gone || null)) return true;
+  return ts(b.linian?.confirmedAt) - ts(a.linian?.confirmedAt) > DAY || (b.linian?.gone && ts(b.linian.checkedAt) - ts(a.linian?.checkedAt) > DAY / 2);
+}
+
+function store(id, entry, { share = true } = {}) {
+  const before = S.cache.get(id);
+  S.cache.set(id, entry);
+  if (entry.issue.team?.key) S.teams.add(entry.issue.team.key);
   dbRun("readwrite", (s) => s.put(entry, id)).catch(() => {});
+  if (share) S.channel?.postMessage({ type: "entry", id, entry });
+  if (entry.org && entry.keep !== false && snapWorthy(before, entry)) {
+    markSnapshot(entry.org);
+  }
+  // The device cache stays bounded; the synced snapshot keeps everything.
   const max = Math.max(50, Number(S.settings.maxCache) || 1000);
   if (S.cache.size > max) {
     const old = [...S.cache.entries()].sort((a, b) => a[1].lastAttempt - b[1].lastAttempt).slice(0, S.cache.size - max);
-    for (const [k] of old) {
+    for (const [k, v] of old) {
+      if (v.org && S.snapshots.get(v.org)?.issues?.[k]) continue; // still in a snapshot file
       S.cache.delete(k);
       dbRun("readwrite", (s) => s.delete(k)).catch(() => {});
     }
   }
 }
 
-// ---------------------------------------------------------------- fetching
+function setupChannel() {
+  if (S.channel || typeof BroadcastChannel === "undefined") return;
+  S.channel = new BroadcastChannel("linian");
+  S.channel.onmessage = (ev) => {
+    const m = ev.data;
+    if (m?.type === "entry" && m.entry?.issue) {
+      if (adopt(m.id, m.entry)) {
+        S.sessionDone.add(m.id);
+        S.missing.delete(m.id);
+        repaint();
+      }
+    }
+  };
+}
 
-const ISSUE_FIELDS = `identifier title description url priority updatedAt
-  state { name color type } assignee { name displayName avatarUrl } team { key name }
-  comments(first: 250) { nodes { id } }`;
+// ---------------------------------------------------------------- synced snapshots in the space
+
+const sys = (name, ...args) => globalThis.client.clientSystem.localSyscall(name, args);
+const snapPath = (org) => `${S.settings.folder}/${org}.json`;
+
+async function loadSnapshots() {
+  let docs = [];
+  try {
+    docs = await sys("space.listDocuments");
+  } catch {
+    return;
+  }
+  const prefix = S.settings.folder + "/";
+  for (const d of docs) {
+    if (!d.name.startsWith(prefix) || !d.name.endsWith(".json")) continue;
+    const snap = await readSnapshot(d.name);
+    if (!snap) continue;
+    S.snapshots.set(snap.workspace.urlKey, snap);
+    for (const [id, issue] of Object.entries(snap.issues)) {
+      adopt(id, {
+        issue,
+        ws: labelFor(snap.workspace.urlKey) || snap.workspace.name,
+        org: snap.workspace.urlKey,
+        fetchedAt: ts(issue.linian?.confirmedAt) || ts(issue.savedAt),
+        lastAttempt: 0,
+        status: "fresh",
+      });
+    }
+  }
+}
+
+async function readSnapshot(path) {
+  try {
+    const bytes = await sys("space.readDocument", path);
+    const snap = JSON.parse(new TextDecoder().decode(bytes));
+    if (snap?.format !== "linian-snapshot" || !snap.workspace?.urlKey || typeof snap.issues !== "object") return null;
+    return snap;
+  } catch {
+    return null;
+  }
+}
+
+const labelFor = (org) => workspaces().find((w) => w.urlKey === org)?.label;
+
+function markSnapshot(org) {
+  S.dirtySnaps.add(org);
+  clearTimeout(S.snapTimer);
+  S.snapTimer = setTimeout(writeSnapshots, 5000);
+}
+
+// Merge what this device knows into the file (newest issue version wins, nothing
+// is ever dropped) and write it only when something changed.
+async function writeSnapshots() {
+  const orgs = [...S.dirtySnaps];
+  S.dirtySnaps.clear();
+  for (const org of orgs) {
+    try {
+      const path = snapPath(org);
+      const onDisk = (await readSnapshot(path)) || S.snapshots.get(org);
+      const ws = workspaces().find((w) => w.urlKey === org);
+      const issues = { ...(onDisk?.issues || {}) };
+      let changed = !onDisk;
+      for (const [id, e] of S.cache) {
+        if (e.org !== org || e.keep === false) continue;
+        const old = issues[id];
+        if (old && (old.updatedAt || "") > (e.issue.updatedAt || "")) continue;
+        if (old && old.updatedAt === e.issue.updatedAt && Array.isArray(old.comments) && lastWord({ issue: old }) >= lastWord(e)) continue;
+        const next = { ...e.issue, savedAt: new Date(e.fetchedAt || Date.now()).toISOString() };
+        if (old && JSON.stringify({ ...old, savedAt: 0 }) === JSON.stringify({ ...next, savedAt: 0 })) continue;
+        issues[id] = next;
+        changed = true;
+      }
+      if (!changed) continue;
+      const sorted = {};
+      for (const id of Object.keys(issues).sort(byIdentifier)) sorted[id] = issues[id];
+      const snap = {
+        format: "linian-snapshot",
+        version: 1,
+        workspace: { name: ws?.org || onDisk?.workspace?.name || org, urlKey: org },
+        issues: sorted,
+      };
+      await sys("space.writeDocument", path, new TextEncoder().encode(JSON.stringify(snap, null, "\t") + "\n"));
+      S.snapshots.set(org, snap);
+    } catch (e) {
+      console.error("Linian: snapshot not saved", e);
+      warnOnce("snap:" + org, "couldn't save the synced copy of your issues; they are still cached on this device.");
+    }
+  }
+}
+
+function byIdentifier(a, b) {
+  const [ta, na] = a.split("-");
+  const [tb, nb] = b.split("-");
+  return ta === tb ? Number(na) - Number(nb) : ta < tb ? -1 : 1;
+}
+
+// ---------------------------------------------------------------- fetching
+//
+// What Linian knows about an issue's life is kept in issue.linian (synced with
+// the snapshot): confirmedAt (Linear last confirmed it), checkedAt (last answer
+// about it), gone ("trashed" | "deleted") and goneAt (when that was noticed).
+// Gone issues are checked again at most daily for a week, then frozen.
+
+const DAY = 864e5;
+const WEEK = 7 * DAY;
+
+// Everything kept about an issue. Comments are kept in full so a saved copy
+// stays useful offline or after access is lost.
+const ISSUE_FIELDS = `id identifier title description url priority createdAt updatedAt archivedAt completedAt canceledAt dueDate estimate
+  state { name color type } assignee { name displayName avatarUrl } creator { name displayName }
+  team { key name } project { name } labels { nodes { name color } }
+  comments(first: 50) { nodes { body createdAt user { name displayName } } }`;
+
+const meta = (e) => e?.issue?.linian || {};
+const ts = (iso) => Date.parse(iso || "") || 0;
+const frozen = (m) => !!m.gone && Date.now() - ts(m.goneAt) > WEEK;
 
 function want(id) {
+  if (!S.ready) return; // saved issues not loaded yet: decide once they are
   if (S.inflight.has(id) || S.queue.has(id) || S.sessionDone.has(id)) return;
+  const now = Date.now();
   const e = S.cache.get(id);
-  if (e) {
+  if (!e) {
+    // Never found: ask at most daily, for a week after first seeing it.
+    const u = S.unknown.get(id);
+    if (u && (now - u.since > WEEK || now - u.checkedAt < DAY)) {
+      S.missing.set(id, "not-found");
+      return;
+    }
+    return enqueue(id);
+  }
+  const m = meta(e);
+  if (m.gone) {
+    if (frozen(m) || now - ts(m.checkedAt || m.goneAt) < DAY) return;
+    return enqueue(id);
+  }
+  // Saved by an older version (no workspace, no comments): fetch it in full once.
+  const outdated = (!e.org || !Array.isArray(e.issue.comments)) && workspaces().length;
+  if (!outdated) {
     if (!S.settings.autoRefresh) return;
-    if (Date.now() - e.fetchedAt < (Number(S.settings.refreshHours) || 6) * 3600e3) return;
+    if (now - e.fetchedAt < (Number(S.settings.refreshHours) || 6) * 3600e3) return;
   }
   enqueue(id);
 }
@@ -215,49 +436,156 @@ function want(id) {
 function enqueue(id) {
   if (S.inflight.has(id) || S.queue.has(id)) return;
   if (!workspaces().length) {
-    S.missing.set(id, "no-workspace");
+    if (!S.cache.has(id)) S.missing.set(id, "no-workspace");
     return;
   }
   S.queue.set(id, 0);
+  schedule(120);
+}
+
+function schedule(ms) {
   clearTimeout(S.timer);
-  S.timer = setTimeout(flush, 120);
+  S.timer = setTimeout(flush, ms);
 }
 
 async function flush() {
-  const jobs = new Map(); // workspace key -> [{id, attempt, ws}]
+  const full = new Map(); // workspace key -> items fetched in full
+  const check = new Map(); // workspace key -> known items: status check first
+  let wait = 0;
   for (const [id, attempt] of S.queue) {
     const ws = candidates(id)[attempt];
-    S.queue.delete(id);
     if (!ws) {
+      S.queue.delete(id);
       finish(id, "not-found");
       continue;
     }
+    const paused = (S.pause.get(ws.key) || 0) - Date.now();
+    if (paused > 0) {
+      wait = Math.max(wait, paused);
+      continue; // Linear asked us to slow down: stays queued
+    }
+    S.queue.delete(id);
     S.inflight.add(id);
-    if (!jobs.has(ws.key)) jobs.set(ws.key, []);
-    jobs.get(ws.key).push({ id, attempt, ws });
+    const e = S.cache.get(id);
+    const known = e?.issue?.id && e.org === ws.urlKey && Array.isArray(e.issue.comments);
+    const target = known ? check : full;
+    if (!target.has(ws.key)) target.set(ws.key, []);
+    target.get(ws.key).push({ id, attempt, ws, e, key: known ? e.issue.id : id });
   }
   const runs = [];
-  for (const list of jobs.values()) {
-    for (let i = 0; i < list.length; i += BATCH) runs.push(fetchBatch(list.slice(i, i + BATCH)));
-  }
+  for (const list of check.values()) for (let i = 0; i < list.length; i += 100) runs.push(checkBatch(list.slice(i, i + 100)));
+  for (const list of full.values()) for (let i = 0; i < list.length; i += BATCH) runs.push(fetchBatch(list.slice(i, i + BATCH)));
   await Promise.all(runs);
+  if (wait) schedule(wait + 50);
   repaint();
+}
+
+// 429 or Linear's RATELIMITED: pause this workspace and keep the work queued.
+function rateLimited(r, items) {
+  const limited = r.status === 429 || (r.json?.errors || []).some((e) => e?.extensions?.code === "RATELIMITED");
+  if (!limited) return false;
+  const after = Number(r.retryAfter) > 0 ? Number(r.retryAfter) * 1000 : 60e3;
+  S.pause.set(items[0].ws.key, Date.now() + after);
+  for (const it of items) {
+    S.inflight.delete(it.id);
+    S.queue.set(it.id, it.attempt);
+  }
+  schedule(after + 50);
+  warnOnce("rate:" + items[0].ws.key, `Linear asked to slow down; “${items[0].ws.label}” pauses for ${Math.round(after / 1000)} s.`);
+  return true;
+}
+
+// One small question per workspace about every known issue in view: does it
+// still exist, is it in the trash, did it change or move? Only changed issues
+// are then fetched in full.
+async function checkBatch(items) {
+  const ws = items[0].ws;
+  const r = await gql(
+    ws.key,
+    `query($ids: [ID!]) { issues(first: 100, includeArchived: true, filter: { id: { in: $ids } }) { nodes { id identifier updatedAt trashed } } }`,
+    { ids: items.map((it) => it.key) },
+  );
+  if (rateLimited(r, items)) return;
+  if (isAuthError(r)) return authFailed(ws, items);
+  const nodes = r.json?.data?.issues?.nodes;
+  const now = Date.now();
+  if (!nodes) {
+    for (const it of items) {
+      S.inflight.delete(it.id);
+      finish(it.id, "unreachable", now);
+    }
+    return;
+  }
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const again = [];
+  for (const it of items) {
+    const n = byId.get(it.key);
+    const m = meta(it.e);
+    if (!n) {
+      S.inflight.delete(it.id);
+      markGone(it.id, it.e, "deleted", now);
+    } else if (n.trashed) {
+      S.inflight.delete(it.id);
+      markGone(it.id, it.e, "trashed", now);
+    } else if (m.gone || (n.updatedAt || "") > (it.e.issue.updatedAt || "") || n.identifier !== it.e.issue.identifier) {
+      again.push(it); // changed, moved or restored: fetch in full
+    } else {
+      S.inflight.delete(it.id);
+      S.sessionDone.add(it.id);
+      const iso = new Date(now).toISOString();
+      store(it.id, {
+        ...it.e,
+        ws: ws.label,
+        fetchedAt: now,
+        lastAttempt: now,
+        status: "fresh",
+        issue: { ...it.e.issue, linian: { ...m, confirmedAt: iso, checkedAt: iso } },
+      });
+    }
+  }
+  if (again.length) await fetchBatch(again);
+}
+
+function markGone(id, e, kind, now) {
+  S.sessionDone.add(id);
+  const m = meta(e);
+  const iso = new Date(now).toISOString();
+  const linian = { ...m, gone: kind, goneAt: m.goneAt || iso, checkedAt: iso };
+  store(id, { ...e, lastAttempt: now, status: "fresh", issue: { ...e.issue, linian } });
+}
+
+function entryFor(node, ws, now) {
+  const issue = { ...node };
+  issue.comments = node.comments?.nodes || [];
+  issue.commentCount = issue.comments.length;
+  issue.labels = node.labels?.nodes || [];
+  const iso = new Date(now).toISOString();
+  issue.linian = { confirmedAt: iso, checkedAt: iso };
+  return { issue, ws: ws.label, org: ws.urlKey, keep: ws.keep !== false, fetchedAt: now, lastAttempt: now, status: "fresh" };
+}
+
+function authFailed(ws, items) {
+  markBad(ws);
+  warnOnce("auth:" + ws.key, `Linear refused the key for “${ws.label}”. Its issues stay readable as last synced; run “Linian: Workspaces” to fix the key.`);
+  const now = Date.now();
+  for (const it of items) {
+    S.inflight.delete(it.id);
+    finish(it.id, "unreachable", now);
+  }
 }
 
 async function fetchBatch(items) {
   const ws = items[0].ws;
   const vars = {};
   const parts = items.map((it, i) => {
-    vars["v" + i] = it.id;
+    vars["v" + i] = it.key || it.id;
     return `i${i}: issue(id: $v${i}) { ${ISSUE_FIELDS} }`;
   });
   const query = `query(${items.map((_, i) => `$v${i}: String!`).join(", ")}) { ${parts.join("\n")} }`;
   const r = await gql(ws.key, query, vars);
   const now = Date.now();
-  if (isAuthError(r)) {
-    markBad(ws);
-    warnOnce("auth:" + ws.key, `Linear refused the key for “${ws.label}”. Run “Linian: Workspaces” to fix it.`);
-  }
+  if (rateLimited(r, items)) return;
+  if (isAuthError(r)) return authFailed(ws, items);
   const data = r.json?.data;
   // One missing issue makes Linear drop the whole answer (data: null) and name
   // it in the error path: settle those, then ask again for the rest.
@@ -268,7 +596,7 @@ async function fetchBatch(items) {
     items.forEach((it, i) => {
       if (!bad.has(i)) return rest.push(it);
       S.inflight.delete(it.id);
-      nextOrFinish(it, "not-found", now);
+      notFound(it, now);
     });
     if (rest.length) await fetchBatch(rest);
     return;
@@ -277,35 +605,50 @@ async function fetchBatch(items) {
     S.inflight.delete(it.id);
     const node = data?.["i" + i];
     if (node) {
-      const { comments, ...issue } = node;
-      issue.commentCount = comments?.nodes?.length ?? 0;
       S.missing.delete(it.id);
-      store(it.id, { issue, ws: ws.label, fetchedAt: now, lastAttempt: now, status: "fresh" });
+      forgetUnknown(it.id);
+      store(it.id, entryFor(node, ws, now));
       S.sessionDone.add(it.id);
       return;
     }
     const err = errs.find((e) => (e.path || [])[0] === "i" + i);
-    const notFound = !!data && (!err || /not found|entity/i.test(err.message || ""));
-    nextOrFinish(it, notFound ? "not-found" : "unreachable", now);
+    if (data && (!err || /not found|entity/i.test(err.message || ""))) notFound(it, now);
+    else finish(it.id, "unreachable", now);
   });
 }
 
-// Not in this workspace: try the next one that might have it, else settle.
-function nextOrFinish(it, why, now) {
-  if (why === "not-found" && candidates(it.id)[it.attempt + 1]) {
+function notFound(it, now) {
+  const e = S.cache.get(it.id);
+  if (e && e.org === it.ws.urlKey) return markGone(it.id, e, "deleted", now);
+  // Not in this workspace: try the next one that might have it, else settle.
+  if (candidates(it.id)[it.attempt + 1]) {
     S.queue.set(it.id, it.attempt + 1);
-    clearTimeout(S.timer);
-    S.timer = setTimeout(flush, 0);
+    schedule(0);
     return;
   }
-  finish(it.id, why, now);
+  finish(it.id, "not-found", now);
 }
 
 function finish(id, why, now = Date.now()) {
   S.sessionDone.add(id);
   const e = S.cache.get(id);
-  if (e) store(id, { ...e, lastAttempt: now, status: why === "not-found" ? "inaccessible" : "unreachable" });
-  else S.missing.set(id, why);
+  if (e) {
+    // No answer: keep everything as it was; only note the attempt.
+    store(id, { ...e, lastAttempt: now, status: why === "not-found" ? e.status : "unreachable" }, { share: false });
+    return;
+  }
+  S.missing.set(id, why);
+  if (why === "not-found") {
+    const u = S.unknown.get(id);
+    const t = { since: u?.since || now, checkedAt: now };
+    S.unknown.set(id, t);
+    dbRun("readwrite", (s) => s.put(t, "?" + id)).catch(() => {});
+  }
+}
+
+function forgetUnknown(id) {
+  if (!S.unknown.delete(id)) return;
+  dbRun("readwrite", (s) => s.delete("?" + id)).catch(() => {});
 }
 
 function markBad(ws) {
@@ -336,31 +679,53 @@ function chipHTML(id, mode) {
   }
   const { issue } = e;
   const color = /^#[0-9a-f]{3,8}$/i.test(issue.state?.color || "") ? issue.state.color : "#888";
-  const stale = e.status !== "fresh" ? " linian-stale" : "";
   const pr = issue.priority ?? 0;
+  const life = lifeOf(id, e);
+  const badge = life.badge ? `<span class="linian-badge linian-badge-${life.kind}" aria-label="${esc(life.short)}">${life.badge}</span>` : "";
   const tip = [
     `${issue.identifier} · ${issue.title}`,
     `${issue.state?.name || ""} · ${PRIORITY_LABELS[pr] || ""}${issue.assignee ? " · " + (issue.assignee.displayName || issue.assignee.name) : ""}`,
     e.ws ? `Workspace: ${e.ws}` : "",
-    e.status === "unreachable"
-      ? `Saved copy, Linear unreachable (updated ${ago(e.fetchedAt)})`
-      : e.status === "inaccessible"
-        ? `Saved copy, no longer accessible (updated ${ago(e.fetchedAt)})`
-        : "",
+    life.line,
     "Click: preview · Ctrl/middle-click: open in Linear",
   ]
     .filter(Boolean)
     .join("\n");
   const href = /^https:\/\//.test(issue.url || "") ? issue.url : "#";
   if (mode === "x") {
-    return `<a class="linian-chip linian-x${stale}" href="${esc(href)}" target="_blank" rel="noopener" title="${esc(tip)}"><span class="linian-dot-t" style="color:${color}">●</span><span class="linian-title">${esc(issue.title)}</span><span class="linian-dot-t" style="color:${color}">•</span></a>`;
+    return `<a class="linian-chip linian-x" href="${esc(href)}" target="_blank" rel="noopener" title="${esc(tip)}"><span class="linian-dot-t" style="color:${color}">●</span><span class="linian-title">${esc(issue.title)}</span><span class="linian-dot-t" style="color:${color}">•</span>${badge}</a>`;
   }
   const prio = S.settings.priorityIcons ? `<span class="linian-pri">${PRIORITY_ICONS[pr] || PRIORITY_ICONS[0]}</span>` : "";
   const avatar =
     S.settings.avatars && issue.assignee?.avatarUrl && /^https:\/\//.test(issue.assignee.avatarUrl)
       ? `<img class="linian-av" src="${esc(issue.assignee.avatarUrl)}" alt="" referrerpolicy="no-referrer" loading="lazy">`
       : "";
-  return `<a class="linian-chip${stale}" href="${esc(href)}" target="_blank" rel="noopener" title="${esc(tip)}">${prio}<span class="linian-id">${esc(issue.identifier)}</span><span class="linian-dot" style="background:${color}"></span>${avatar}</a>`;
+  return `<a class="linian-chip" href="${esc(href)}" target="_blank" rel="noopener" title="${esc(tip)}">${prio}<span class="linian-id">${esc(issue.identifier)}</span><span class="linian-dot" style="background:${color}"></span>${avatar}${badge}</a>`;
+}
+
+const fmtDate = (t) => new Date(t).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
+
+// What to tell about an issue's life: badge on the chip, a tooltip line and a
+// card banner. Archived issues and short outages say nothing; a refused or
+// removed key says nothing on chips (the card notes the last sync).
+function lifeOf(id, e) {
+  const m = meta(e);
+  const now = Date.now();
+  const moved = e.issue.identifier !== id ? `Moved: ${id} is now ${e.issue.identifier}.` : "";
+  if (m.gone === "deleted") {
+    const fz = frozen(m) ? ` Linian stopped checking on ${fmtDate(ts(m.goneAt) + WEEK)}.` : "";
+    return { kind: "deleted", badge: "✖", short: "deleted", line: `Deleted in Linear (noticed ${fmtDate(ts(m.goneAt))}); this is the last saved version.`, banner: `Deleted in Linear, noticed ${fmtDate(ts(m.goneAt))}. This is the last saved version.${fz}`, moved };
+  }
+  if (m.gone === "trashed") {
+    const fz = frozen(m) ? ` Linian stopped checking on ${fmtDate(ts(m.goneAt) + WEEK)}.` : "";
+    return { kind: "trashed", badge: "🗑", short: "in trash", line: `In Linear's trash since ${fmtDate(ts(m.goneAt))}; it can still be restored there.`, banner: `In Linear's trash since ${fmtDate(ts(m.goneAt))}. It can be restored there; this is the last saved version.${fz}`, moved };
+  }
+  const live = workspaces().some((w) => w.urlKey === e.org && !w.bad);
+  const confirmed = ts(m.confirmedAt) || e.fetchedAt;
+  if (live && now - confirmed > WEEK) {
+    return { kind: "unverified", badge: "↻", short: "not confirmed lately", line: `Not confirmed by Linear since ${fmtDate(confirmed)}.`, banner: `Not confirmed by Linear since ${fmtDate(confirmed)}; showing the last saved version.`, moved };
+  }
+  return { kind: "", badge: "", short: "", line: moved, banner: "", moved, synced: live ? "" : `Last synced on ${fmtDate(confirmed)}.` };
 }
 
 function fillChip(el, id, mode) {
@@ -387,6 +752,11 @@ function repaint() {
   } catch {
     /* ignore */
   }
+}
+
+// Every chip on screen (editor and rendered widgets) asks for what it needs.
+function wantVisible() {
+  for (const id of new Set([...document.querySelectorAll(".linian-wrap[data-lin]")].map((el) => el.dataset.lin))) want(id);
 }
 
 function makeWrap(id, mode) {
@@ -771,23 +1141,28 @@ function renderCard(id) {
   const color = /^#[0-9a-f]{3,8}$/i.test(issue.state?.color || "") ? issue.state.color : "#888";
   const pr = issue.priority ?? 0;
   const n = issue.commentCount ?? 0;
-  const fresh =
-    e.status === "fresh"
-      ? `Updated ${ago(e.fetchedAt)}`
-      : e.status === "inaccessible"
-        ? `Saved copy, no longer accessible in Linear (updated ${ago(e.fetchedAt)})`
-        : `Saved copy, Linear unreachable (updated ${ago(e.fetchedAt)})`;
+  const life = lifeOf(id, e);
+  const fresh = life.synced || `Checked ${ago(ts(meta(e).checkedAt) || e.fetchedAt)}`;
   box.innerHTML = `<div class="linian-card">
     <div class="linian-head"><span class="linian-cid">${esc(issue.identifier)}</span><span class="linian-pill" style="background:${color}">${esc(issue.state?.name || "")}</span><button class="linian-x-btn" data-close title="Close">×</button></div>
+    ${life.banner ? `<div class="linian-banner linian-banner-${life.kind}">${life.badge} ${esc(life.banner)}</div>` : ""}
+    ${life.moved ? `<div class="linian-note">${esc(life.moved)}</div>` : ""}
     <h2 class="linian-ctitle">${esc(issue.title)}</h2>
     <div class="linian-meta">
       <span>${esc(issue.team?.name || "")}${e.ws ? ` <span class="linian-ws">${esc(e.ws)}</span>` : ""}</span>
       ${issue.assignee ? `<span>@${esc(issue.assignee.displayName || issue.assignee.name)}</span>` : ""}
       <span>${PRIORITY_ICONS[pr] || ""} ${esc(PRIORITY_LABELS[pr] || "")}</span>
       <span>💬 ${n} comment${n === 1 ? "" : "s"}</span>
+      ${issue.project?.name ? `<span>📁 ${esc(issue.project.name)}</span>` : ""}
     </div>
+    ${(issue.labels || []).length ? `<div class="linian-labels">${issue.labels.map((l) => `<span class="linian-label"><span class="linian-dot" style="background:${/^#[0-9a-f]{3,8}$/i.test(l.color || "") ? l.color : "#888"}"></span>${esc(l.name)}</span>`).join("")}</div>` : ""}
     ${issue.description ? `<div class="linian-desc">${markdown(issue.description)}</div>` : `<div class="linian-desc linian-empty">No description.</div>`}
-    <div class="linian-foot"><span class="linian-fresh${e.status === "fresh" ? "" : " linian-warn"}">${esc(fresh)}</span>
+    ${(issue.comments || []).length ? `<details class="linian-comments"><summary>Comments (${issue.comments.length})</summary>${issue.comments
+      .slice()
+      .sort((a, b) => (a.createdAt || "").localeCompare(b.createdAt || ""))
+      .map((c) => `<div class="linian-comment"><div class="linian-muted">${esc(c.user?.displayName || c.user?.name || "someone")} · ${esc((c.createdAt || "").slice(0, 10))}</div>${markdown(c.body)}</div>`)
+      .join("")}</details>` : ""}
+    <div class="linian-foot"><span class="linian-fresh">${esc(fresh)}</span>
       <a class="linian-btn" href="${esc(/^https:\/\//.test(issue.url || "") ? issue.url : "#")}" target="_blank" rel="noopener">Open in Linear</a></div>
   </div>`;
 }
@@ -803,7 +1178,8 @@ export function openWorkspaces() {
         ws.length
           ? `<ul class="linian-wslist">${ws
               .map(
-                (w, i) => `<li><div><strong>${esc(w.label)}</strong> <span class="linian-muted">${esc(w.org || "")}</span>${w.bad ? ' <span class="linian-warn">key refused</span>' : ""}<br><span class="linian-muted">Teams: ${esc((w.teams || []).join(", ") || "none")}</span></div>
+                (w, i) => `<li><div><strong>${esc(w.label)}</strong> <span class="linian-muted">${esc(w.org || "")}</span>${w.bad ? ' <span class="linian-warn">key refused</span>' : ""}<br><span class="linian-muted">Teams: ${esc((w.teams || []).join(", ") || "none")}</span>
+                <br><label class="linian-check"><input type="checkbox" data-keep="${i}"${w.keep === false ? "" : " checked"}> Keep a synced copy in the space</label></div>
                 <div class="linian-row"><button data-test="${i}">Test</button><button data-del="${i}">Remove</button></div></li>`,
               )
               .join("")}</ul>`
@@ -813,7 +1189,8 @@ export function openWorkspaces() {
         <label>Label <input name="label" placeholder="e.g. Work" autocomplete="off"></label>
         <label>Personal API key <input name="key" type="password" placeholder="lin_api_…" autocomplete="off" spellcheck="false"></label>
         <p class="linian-note">Create one in Linear: Settings → Account → Security &amp; access → Personal API keys. Read access is enough.</p>
-        <div class="linian-row"><span class="linian-msg${bad ? " linian-warn" : ""}">${esc(msg)}</span><button type="submit" class="linian-btn">Add workspace</button></div>
+        <label class="linian-check"><input type="checkbox" name="keep" checked> Keep a synced copy of its issues in the space (<code>${esc(S.settings.folder)}/</code>), so they stay readable offline, on every device and after the key stops working</label>
+        ${msg ? `<div class="linian-banner${bad ? " linian-banner-bad" : ""}">${esc(msg)}</div>` : ""}<div class="linian-row"><span></span><button type="submit" class="linian-btn">Add workspace</button></div>
       </form>
     </div>`;
     box.querySelector("form").addEventListener("submit", async (ev) => {
@@ -827,7 +1204,7 @@ export function openWorkspaces() {
         const info = await inspectKey(key);
         const all = workspaces().filter((w) => w.key !== key);
         const label = f.label.value.trim() || info.org;
-        all.push({ label, key, org: info.org, urlKey: info.urlKey, teams: info.teams });
+        all.push({ label, key, org: info.org, urlKey: info.urlKey, teams: info.teams, keep: f.keep.checked });
         saveWorkspaces(all);
         resetSession();
         repaint();
@@ -845,6 +1222,14 @@ export function openWorkspaces() {
         resetSession();
         refreshEditor();
         draw("Removed.");
+      }),
+    );
+    box.querySelectorAll("[data-keep]").forEach((b) =>
+      b.addEventListener("change", () => {
+        const all = workspaces();
+        all[Number(b.dataset.keep)].keep = b.checked;
+        saveWorkspaces(all);
+        draw(b.checked ? "Issues from this workspace are kept in the space from now on." : "No new issues from this workspace go into the space; what is there stays.");
       }),
     );
     box.querySelectorAll("[data-test]").forEach((b) =>
@@ -905,7 +1290,11 @@ const CSS = `
 .linian-dot-t{margin:0 .25em;}
 .linian-loading{opacity:.55;}
 .linian-off{opacity:.55;border-style:dashed;cursor:help;}
-.linian-stale{border-style:dashed;}
+.linian-badge{font-size:.78em;line-height:1;margin-left:.05em;}
+.linian-badge-deleted{color:#c0392b;font-weight:700;}
+.linian-badge-unverified{opacity:.65;}
+.linian-banner.linian-banner-deleted,.linian-banner.linian-banner-trashed{background:color-mix(in srgb,#c0392b 12%,transparent);border-color:#c0392b;font-weight:500;}
+.linian-banner.linian-banner-unverified{background:color-mix(in srgb,#d68910 14%,transparent);border-color:#d68910;font-weight:500;}
 .linian-back{position:fixed;inset:0;z-index:10000;background:rgba(0,0,0,.35);display:flex;align-items:flex-start;justify-content:center;padding:8vh 12px 12px;box-sizing:border-box;}
 .linian-modal{width:min(640px,100%);max-height:84vh;overflow:auto;border-radius:12px;box-shadow:0 12px 40px rgba(0,0,0,.3);
   background:var(--root-background-color,#fff);color:var(--root-color,#222);font-family:var(--ui-font,inherit);}
@@ -938,6 +1327,14 @@ const CSS = `
 .linian-form label{display:flex;flex-direction:column;gap:3px;font-size:.9em;}
 .linian-form input{font:inherit;padding:6px 8px;border-radius:6px;border:1px solid color-mix(in srgb,currentColor 25%,transparent);background:transparent;color:inherit;}
 .linian-msg{font-size:.9em;}
+.linian-banner{padding:8px 10px;border-radius:8px;font-weight:600;background:color-mix(in srgb,#2e9d57 18%,transparent);border:1px solid #2e9d57;}
+.linian-banner-bad{background:color-mix(in srgb,#c0392b 15%,transparent);border-color:#c0392b;}
+.linian-check{display:flex!important;flex-direction:row!important;gap:6px;align-items:flex-start;font-size:.85em;}
+.linian-check input{margin-top:.2em;}
+.linian-labels{display:flex;flex-wrap:wrap;gap:6px;}
+.linian-label{display:inline-flex;align-items:center;gap:5px;font-size:.82em;padding:0 8px;border-radius:999px;border:1px solid color-mix(in srgb,currentColor 20%,transparent);}
+.linian-comments summary{cursor:pointer;font-size:.9em;opacity:.8;}
+.linian-comment{border-left:2px solid color-mix(in srgb,currentColor 20%,transparent);padding:2px 0 2px 10px;margin:8px 0;font-size:.92em;}
 `;
 
 function ensureStyle() {
@@ -952,7 +1349,7 @@ function ensureStyle() {
 
 // ---------------------------------------------------------------- entry points (called from the library page)
 
-export function install(priorityIcons, avatars, autoRefresh, refreshHours, maxCache, notify) {
+export function install(priorityIcons, avatars, autoRefresh, refreshHours, maxCache, notify, folder) {
   const before = JSON.stringify(S.settings);
   S.settings = {
     priorityIcons: priorityIcons !== false,
@@ -960,13 +1357,23 @@ export function install(priorityIcons, avatars, autoRefresh, refreshHours, maxCa
     autoRefresh: autoRefresh !== false,
     refreshHours: Number(refreshHours) > 0 ? Number(refreshHours) : 6,
     maxCache: Number(maxCache) > 0 ? Number(maxCache) : 1000,
+    folder: String(folder || "Library/Linian").replace(/^\/+|\/+$/g, "") || "Library/Linian",
   };
   if (typeof notify === "function") S.notify = notify;
   ensureStyle();
   if (!S.clickBound) {
     document.addEventListener("click", onChipClick, true);
+    // Back online: retry what failed while offline.
+    window.addEventListener("online", () => {
+      for (const [id, why] of S.missing) if (why === "unreachable") S.sessionDone.delete(id);
+      for (const [id, e] of S.cache) if (e.status === "unreachable") S.sessionDone.delete(id);
+      S.missing.clear();
+      refreshEditor();
+      wantVisible();
+    });
     S.clickBound = true;
   }
+  setupChannel();
   loadCache();
   const status = attach();
   if (JSON.stringify(S.settings) !== before) repaint();
@@ -988,6 +1395,7 @@ export function refresh() {
 
 export async function clearCache() {
   S.cache.clear();
+  S.unknown.clear();
   resetSession();
   try {
     await dbRun("readwrite", (s) => s.clear());
@@ -995,6 +1403,41 @@ export async function clearCache() {
     /* ignore */
   }
   refreshEditor();
+}
+
+// Replace the shortcodes on the open page with plain markdown links carrying the
+// saved title and status, so the page reads the same without Linian or Linear.
+export function freezePage() {
+  const view = globalThis.client?.editorView;
+  if (!view) return 0;
+  const doc = view.state.doc;
+  const text = doc.toString();
+  const code = codeRanges(doc);
+  const known = knownTeams();
+  const changes = [];
+  SHORTCODE.lastIndex = 0;
+  let mm;
+  while ((mm = SHORTCODE.exec(text))) {
+    const s = mm.index;
+    const e = s + mm[0].length;
+    if (!acceptShortcode(mm[2], known)) continue;
+    const before = s > 0 ? text[s - 1] : "";
+    const after = text[e] || "";
+    if (before === "[" || before === "!" || after === "(" || after === "]" || after === "[" || after === ":") continue;
+    if (inRanges(code, s)) continue;
+    const entry = S.cache.get(mm[2]);
+    if (!entry) continue;
+    const { issue } = entry;
+    const gone = meta(entry).gone === "deleted" ? " · deleted" : meta(entry).gone === "trashed" ? " · in trash" : "";
+    const label = `${issue.identifier} · ${issue.title} · ${issue.state?.name || ""}${gone}`.replace(/([\\[\]|])/g, "\\$1");
+    changes.push({ from: s, to: e, insert: `[${label}](${issue.url})` });
+  }
+  if (changes.length) view.dispatch({ changes });
+  return changes.length;
+}
+
+export function requestLog() {
+  return S.trace.slice();
 }
 
 export function version() {

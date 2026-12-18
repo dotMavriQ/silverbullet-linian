@@ -25,12 +25,25 @@ Linear issues, inline in your notes.
 * Put the cursor on a chip to edit its text.
 * Works in tables too. Not inside code, and not in links like `[TEAM-123](https://…)`.
 
-Issues are cached on each device, so chips show at once and offline, and are refreshed in the background when older than the time set below.
+## Your issues stay yours
+* Every issue Linian loads is cached on the device, so chips, tooltips and cards work offline.
+* With **Keep a synced copy** on (per key, on by default), issues also go into one JSON file per Linear workspace in `Library/Linian/`. The file syncs to all your devices (including ones without a key) and keeps its version history. It is never trimmed, so issues stay readable after a key stops working. It includes descriptions, labels, project and comments.
+* **Linian: Freeze issues on this page** turns the chips on a page into plain links with title and status, readable anywhere and forever.
+
+Chips never go grey and never lose information. When something is off, a small mark says what:
+* 🗑 the issue is in Linear's trash (it can still be restored there)
+* ✖ the issue was deleted in Linear; the chip and card show the last saved version
+* ↻ Linear hasn't confirmed the issue for more than 7 days although your key works (e.g. a long time offline)
+
+Archived issues and issues moved to another team (shown with their new number) need no mark. Deleted and trashed issues are checked again at most once a day for 7 days, then left alone for good. If a key stops working (say you left a job), its issues keep showing as they were; the card tells when they were last synced.
+
+Linian doesn't poll. It asks Linear only about issues you have on screen, at most every few hours (setting below). For issues it already knows, it asks a single question per workspace: *which of these changed?* When Linear asks it to slow down, it waits, and it never sends more than 30 requests a minute per key.
 
 ## Commands
 * **Linian: Workspaces**: add, test and remove workspace keys
-* **Linian: Refresh issues**: fetch the issues on this page again
-* **Linian: Clear cache**: forget every saved issue on this device
+* **Linian: Refresh issues**: check the issues on this page again now
+* **Linian: Freeze issues on this page**: replace the chips with plain links (title and status), undoable
+* **Linian: Clear cache**: forget the issues cached on this device (the synced copy stays)
 
 ## Settings
 Under *Linian* in the Configuration tab, or with `config.set` in your config page.
@@ -62,10 +75,16 @@ config.define("linianRefreshHours", {
   ui = {category = "Linian", label = "Refresh after (hours)"},
 })
 config.define("linianMaxCachedIssues", {
-  description = "Most issues kept in each device's cache",
+  description = "Most issues kept in each device's own cache (the synced copy in the space keeps all)",
   type = "number",
   default = 1000,
-  ui = {category = "Linian", label = "Cache size"},
+  ui = {category = "Linian", label = "Device cache size"},
+})
+config.define("linianSnapshotFolder", {
+  description = "Folder in the space for the synced copies of your issues (one JSON file per Linear workspace)",
+  type = "string",
+  default = "Library/Linian",
+  ui = {category = "Linian", label = "Synced copy folder"},
 })
 ```
 
@@ -85,7 +104,8 @@ local function linianAttach()
       config.get("linianBackgroundRefresh", true),
       config.get("linianRefreshHours", 6),
       config.get("linianMaxCachedIssues", 1000),
-      function(msg, kind) editor.flashNotification("Linian: " .. msg, kind or "info") end
+      function(msg, kind) editor.flashNotification("Linian: " .. msg, kind or "info") end,
+      config.get("linianSnapshotFolder", "Library/Linian")
     )
     if problem then
       editor.flashNotification("Linian can't hook into this SilverBullet version (" .. problem .. "). Your pages are not affected.", "error")
@@ -107,6 +127,17 @@ command.define {
   run = function()
     local n = linianModule().refresh()
     editor.flashNotification("Linian: refreshing " .. n .. " issue chip(s)")
+  end,
+}
+command.define {
+  name = "Linian: Freeze issues on this page",
+  run = function()
+    local n = linianModule().freezePage()
+    if n == 0 then
+      editor.flashNotification("Linian: nothing to freeze on this page")
+    else
+      editor.flashNotification("Linian: froze " .. n .. " issue(s) into plain links (undo with Ctrl+Z)")
+    end
   end,
 }
 command.define {
